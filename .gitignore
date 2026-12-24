@@ -1,0 +1,29 @@
+# 模型（大文件，本地部署）
+models/
+backend/testdata/
+
+# 测试素材（输入图/参照/对比图，本地测试数据）
+input/
+reference/
+
+# Python venv
+backend/.venv/
+backend/.torch-home/
+.venv-qwen/
+__pycache__/
+*.pyc
+
+# 缓存目录
+.cache/
+.cargo-home/
+.DS_Store
+
+# Rust 构建产物
+app/target/
+native/target/
+
+# 输出产物（本地生成的大图与中间结果）
+output/
+
+# 嵌套实验仓库 / 旧版 Python 原型与权重备份
+backend/
