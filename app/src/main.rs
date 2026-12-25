@@ -70,9 +70,9 @@ struct PhotoRestoreApp {
     input_tex: Option<egui::TextureHandle>,
     input_size: Option<[usize; 2]>,
     result_tex: Option<egui::TextureHandle>,
-    stage_texs: [Option<egui::TextureHandle>; 3],
+    stage_texs: [Option<egui::TextureHandle>; 5],
     active_stage_view: usize,
-    current_stage: usize, // 0=未开始, 1=Stage1, 2=Stage2, 3=Stage3, 4=完成
+    current_stage: usize, // 0=未开始, 1..5=Stage1..5, 6=完成
     cfg: RestoreConfig,
     rx: Option<mpsc::Receiver<BackendEvent>>,
     status: String,
@@ -97,8 +97,8 @@ impl Default for PhotoRestoreApp {
             input_tex: None,
             input_size: None,
             result_tex: None,
-            stage_texs: [None, None, None],
-            active_stage_view: 2,
+            stage_texs: [None, None, None, None, None],
+            active_stage_view: 4,
             current_stage: 0,
             cfg: RestoreConfig::default(),
             rx: None,
@@ -143,7 +143,7 @@ impl PhotoRestoreApp {
                 self.input_tex = Some(tex);
                 self.input_path = Some(path);
                 self.result_tex = None;
-                self.stage_texs = [None, None, None];
+                self.stage_texs = [None, None, None, None, None];
                 self.current_stage = 0;
                 self.status.clear();
             }
@@ -441,7 +441,11 @@ impl PhotoRestoreApp {
                     self.log_line = line;
                 }
                 BackendEvent::Status(msg) => {
-                    if msg.contains("Stage 3") || msg.contains("回贴") {
+                    if msg.contains("Stage 5") || msg.contains("RealESRGAN") || msg.contains("Stage 6") {
+                        self.current_stage = 5;
+                    } else if msg.contains("Stage 4") || msg.contains("FLUX") {
+                        self.current_stage = 4;
+                    } else if msg.contains("Stage 3") || msg.contains("回贴") {
                         self.current_stage = 3;
                     } else if msg.contains("Stage 2") || msg.contains("Qwen") || msg.contains("上色") {
                         self.current_stage = 2;
@@ -451,11 +455,11 @@ impl PhotoRestoreApp {
                     self.status = msg;
                 }
                 BackendEvent::StageReady(stage_idx, path) => {
-                    if stage_idx < 3 {
+                    if stage_idx < 5 {
                         if let Some(tex) = self.load_texture(ui.ctx(), &format!("stage_{stage_idx}"), &path) {
                             self.stage_texs[stage_idx] = Some(tex.clone());
                             self.active_stage_view = stage_idx;
-                            if stage_idx == 2 {
+                            if stage_idx == 4 {
                                 self.result_tex = Some(tex);
                             }
                         }
@@ -463,14 +467,14 @@ impl PhotoRestoreApp {
                 }
                 BackendEvent::Done(path) => {
                     self.status = "完成".to_string();
-                    self.current_stage = 4;
+                    self.current_stage = 6;
                     self.is_processing = false;
                     finished = true;
                     match self.load_texture(ui.ctx(), "result", &path) {
                         Some(tex) => {
-                            self.stage_texs[2] = Some(tex.clone());
+                            self.stage_texs[4] = Some(tex.clone());
                             self.result_tex = Some(tex);
-                            self.active_stage_view = 2;
+                            self.active_stage_view = 4;
                         }
                         None => {
                             self.status = format!("修复完成，但结果图加载失败: {}", path.display());
@@ -552,13 +556,15 @@ impl eframe::App for PhotoRestoreApp {
                 if !self.status.is_empty() || self.current_stage > 0 {
                     ui.separator();
                     let progress = match self.current_stage {
-                        1 => 0.33,
-                        2 => 0.66,
-                        3 => 0.90,
-                        4 => 1.0,
+                        1 => 0.18,
+                        2 => 0.42,
+                        3 => 0.56,
+                        4 => 0.80,
+                        5 => 0.94,
+                        6 => 1.0,
                         _ => 0.0,
                     };
-                    if self.is_processing || self.current_stage == 4 {
+                    if self.is_processing || self.current_stage == 6 {
                         ui.add(
                             egui::ProgressBar::new(progress)
                                 .desired_width(120.0)
@@ -654,7 +660,7 @@ impl eframe::App for PhotoRestoreApp {
                 ui.horizontal(|ui| {
                     ui.label("阶段产物预览");
                     ui.separator();
-                    let names = ["Stage 1 人脸", "Stage 2 大模型", "Stage 3 最终"];
+                    let names = ["S1 人脸", "S2 Qwen", "S3 回贴", "S4 FLUX", "S5 超分"];
                     for (i, label) in names.iter().enumerate() {
                         ui.selectable_value(&mut self.active_stage_view, i, *label);
                     }
@@ -678,9 +684,9 @@ impl eframe::App for PhotoRestoreApp {
                     }
                     1 => {
                         ui.horizontal(|ui| {
-                            ui.label("Qwen步数:");
-                            ui.selectable_value(&mut self.cfg.qwen_steps, 4, "4步");
-                            ui.selectable_value(&mut self.cfg.qwen_steps, 8, "8步");
+                            ui.label("Qwen模式:");
+                            ui.selectable_value(&mut self.cfg.qwen_steps, 4, "4步加速(LoRA)");
+                            ui.selectable_value(&mut self.cfg.qwen_steps, 28, "28步标准(无LoRA)");
                             ui.separator();
                             if ui.button("选择参考图").clicked() {
                                 if let Some(path) = rfd::FileDialog::new()
@@ -718,7 +724,7 @@ impl eframe::App for PhotoRestoreApp {
                                 );
                             });
                     }
-                    _ => {
+                    2 => {
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Slider::new(&mut self.cfg.paste_blend, 0.0..=1.0)
@@ -726,6 +732,22 @@ impl eframe::App for PhotoRestoreApp {
                             );
                             if ui.add_enabled(can_run, egui::Button::new("只跑 Stage 3")).clicked() {
                                 self.start_restore_stage(Some(3));
+                            }
+                        });
+                    }
+                    3 => {
+                        ui.horizontal(|ui| {
+                            ui.label("FLUX.1 Kontext q4 · 12步洗背景精修 (896×1296)");
+                            if ui.add_enabled(can_run, egui::Button::new("只跑 Stage 4")).clicked() {
+                                self.start_restore_stage(Some(4));
+                            }
+                        });
+                    }
+                    _ => {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.cfg.with_fabric, "可选：布纹精修");
+                            if ui.add_enabled(can_run, egui::Button::new("只跑 Stage 5")).clicked() {
+                                self.start_restore_stage(Some(5));
                             }
                         });
                     }

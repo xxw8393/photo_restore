@@ -319,6 +319,18 @@ SCUNet 降噪：原图 1.93 → PSNR 版 1.55（清晰度 272→245）/ GAN 版 
 - `app/src/main.rs`：新增交互式 Mask 编辑器（`编辑 Mask` 开关、`画笔`/`橡皮擦`、笔刷大小 `8..=80`、`清空`、`保存 Mask` 输出 `<原图>_mask.png`），`cargo check --manifest-path app/Cargo.toml` 通过。
 - `scripts/convert_all_mnn.sh`：将 **`lama`** 与 **`DDColor`** 设为强制 **FP32** 转换（不加 `--fp16`），其余模型维持 `--fp16`。
 
+### ⑧ 终极纯本地流水线定案（2026-12-25 追加）
+- **新增组件**：
+  - `scripts/segment_human_masks.py`：`SegFormer-B2`（`mattmdjaga/segformer_b2_clothes`，~109 MB）生成像素级 `face`/`clothes`/`bg`/`damage` 四层 Mask。
+  - `native/examples/realesr_run.rs`：纯 Rust + 本地 `models/realesr_x2.mnn` 执行 2× 超分（实测 `896×1296 → 1792×2592` 仅 **`13s`**）。
+  - `app/src/main.rs` & `app/src/backend.rs`：按阶段分组 UI、`自动初稿`、`点选删块`（自动命中顶层可见色块）、`面部增强修复` 开关（局部对称补损 + 亮度/对比度匹配）、`4步加速(LoRA)`/`28步标准(无LoRA)`、多行 Prompt、双图参考图、`tqdm` `\r` 实时日志底栏。
+- **关键实测结论**：
+  - `lama.mnn` 与 `DDColor.mnn` 均已确认是 FP32；`lama.mnn` 棋盘格为 MNN 运行时对 FFT/FourierUnit 算子的兼容 bug。
+  - `FLUX.1 Kontext q4`（`9.61 GB`，`20.49 GB` 峰值 MLX，`42s/it`）直接修原图会严重漂移人脸与构图，但作为 **`Qwen → Stage 3` 之后的精修 pass**（`896×1296`，`12 步`，`guidance 2.5`，仅 `8m52s`）可彻底洗平背景并保持 7 人身份与坐姿 100% 锁死。
+  - `RealESRGAN` 2× 超分（`13s`）显著提升全局锐度与织物平滑度；自动选块高频布纹移植（`<1s`，严格排除 `face` mask 与高色度格子衬衫）作为可选锦上添花步骤。
+- **固化最终纯本地流程**：
+  `Stage 1（OSDFace 60% + GFPGAN 40% + 局部对称补损） → Stage 2（Qwen-Image-Edit-2511 q4 4 步 LoRA --no-bake-lora） → Stage 3（纯 Rust 无重影回贴） → Stage 4（FLUX.1 Kontext q4 12 步 guidance 2.5 洗背景） → Stage 5（RealESRGAN 2× 超分） → [可选] 自动选块高频布纹移植`。
+
 ## 2026-12-24 · 修脸 23.5GB 内存峰值定位与修复
 
 - **根因**：`ModelKind::Face` 懒加载时无条件加载了 `OSDFace_UNet.mnn`（1.6GB）及配套 `VAE_enc`/`VAE_dec`/`VRE_enc`/`EmbedChange`，即使在 `auto` / `gfpgan` / `restoreformer` 模式下也会触发 OSDFace 的巨大内存分配。

@@ -61,6 +61,7 @@ pub struct RestoreConfig {
     pub qwen_steps: u32,
     pub paste_blend: f32,
     pub mirror_eyes: bool,
+    pub with_fabric: bool,
     pub prompt: String,
     pub ref_image: Option<PathBuf>,
 }
@@ -72,6 +73,7 @@ impl Default for RestoreConfig {
             qwen_steps: 4,
             paste_blend: 1.0,
             mirror_eyes: true,
+            with_fabric: false,
             prompt: DEFAULT_QWEN_PROMPT.to_string(),
             ref_image: None,
         }
@@ -81,7 +83,7 @@ impl Default for RestoreConfig {
 pub enum BackendEvent {
     Status(String),
     Log(String),
-    StageReady(usize, PathBuf), // 0=Stage1 人脸, 1=Stage2 大模型, 2=Stage3 最终
+    StageReady(usize, PathBuf), // 0=S1, 1=S2, 2=S3, 3=S4(FLUX), 4=S5(ESRGAN), 5=S6(布纹)
     Done(PathBuf),
     Error(String),
 }
@@ -143,10 +145,15 @@ impl Backend {
             let orig_blend = work_dir.join(format!("{stem}_orig_blend.png"));
             let boxes_json = work_dir.join(format!("{stem}_face_boxes.json"));
             let qwen_out = work_dir.join(format!("{stem}_qwen_{}step.png", cfg.qwen_steps));
+            let s3_out = work_dir.join(format!("{stem}_s3_hybrid.png"));
+            let s4_out = work_dir.join(format!("{stem}_s4_flux.png"));
+            let s5_out = work_dir.join(format!("{stem}_s5_realesr2x.png"));
 
             let run_s1 = only_stage.is_none() || only_stage == Some(1);
             let run_s2 = only_stage.is_none() || only_stage == Some(2);
             let run_s3 = only_stage.is_none() || only_stage == Some(3);
+            let run_s4 = only_stage.is_none() || only_stage == Some(4);
+            let run_s5 = only_stage.is_none() || only_stage == Some(5);
 
             // Stage 1: OSDFace + GFPGAN + 人脸框导出 + 融合
             if run_s1 {
@@ -199,12 +206,12 @@ impl Backend {
                     "Stage 2/3：Qwen 大模型重绘中（{steps_str} 步）…"
                 )));
                 let qwen_script = root.join("scripts/qwen_restore_batch.py");
+                let use_lora = cfg.qwen_steps == 4;
+                let guidance = if use_lora { "1.0" } else { "4.0" };
                 let mut qwen_args = vec![
                     qwen_script.to_string_lossy().into_owned(),
                     "--model".into(),
                     qwen_model.to_string_lossy().into_owned(),
-                    "--lora".into(),
-                    qwen_lora.to_string_lossy().into_owned(),
                     "--input".into(),
                     input.to_string_lossy().into_owned(),
                     "--output".into(),
@@ -214,9 +221,13 @@ impl Backend {
                     "--steps".into(),
                     steps_str.clone(),
                     "--guidance".into(),
-                    "1.0".into(),
+                    guidance.into(),
                     "--overwrite".into(),
                 ];
+                if use_lora {
+                    qwen_args.push("--lora".into());
+                    qwen_args.push(qwen_lora.to_string_lossy().into_owned());
+                }
                 if let Some(ref_img) = &cfg.ref_image {
                     qwen_args.push("--ref-image".into());
                     qwen_args.push(ref_img.to_string_lossy().into_owned());
@@ -241,14 +252,14 @@ impl Backend {
                     ));
                     return;
                 }
-                let _ = tx.send(BackendEvent::Status("Stage 3/3：纯 Rust 人脸精确回贴…".into()));
+                let _ = tx.send(BackendEvent::Status("Stage 3/5：纯 Rust 人脸精确回贴…".into()));
                 let blend_str = format!("{:.2}", cfg.paste_blend);
                 let ok = run_stream(
                     Command::new(&bin).args([
                         "--input", &orig_blend.to_string_lossy(),
                         "--base", &qwen_out.to_string_lossy(),
                         "--boxes", &boxes_json.to_string_lossy(),
-                        "--output", &output.to_string_lossy(),
+                        "--output", &s3_out.to_string_lossy(),
                         "--blend", &blend_str,
                         "--trim-border", "8",
                     ]),
@@ -258,7 +269,86 @@ impl Backend {
                     let _ = tx.send(BackendEvent::Error("Stage 3 人脸回贴失败".into()));
                     return;
                 }
-                let _ = tx.send(BackendEvent::StageReady(2, output.clone()));
+                let _ = tx.send(BackendEvent::StageReady(2, s3_out.clone()));
+                if only_stage == Some(3) {
+                    let _ = tx.send(BackendEvent::Done(s3_out));
+                    return;
+                }
+            }
+
+            // Stage 4: FLUX.1 Kontext q4 洗背景与织物精修（12 步, 896x1296）
+            if run_s4 {
+                if !s3_out.exists() {
+                    let _ = tx.send(BackendEvent::Error("Stage 4 缺少 Stage 3 产物".into()));
+                    return;
+                }
+                let _ = tx.send(BackendEvent::Status("Stage 4/5：FLUX.1 Kontext 洗背景精修（约 9 分钟）…".into()));
+                let kontext_bin = root.join(".venv-qwen/bin/mflux-generate-kontext");
+                let ok = run_stream(
+                    Command::new(&kontext_bin).args([
+                        "-q", "4",
+                        "--image-path", &s3_out.to_string_lossy(),
+                        "--width", "896",
+                        "--height", "1296",
+                        "--prompt", "Keep EVERY person's exact face, identity, expression, gender, age, hairstyle, cap, and exact seated/standing pose completely unchanged. Completely clean and smooth the mottled, blotchy, wrinkled background wall into a spotless, evenly lit, finely textured vintage warm-gray studio portrait backdrop. Re-render all clothing with smooth, clean, finely woven, high-resolution realistic cotton and wool fabric texture, crisp plaid lines, natural soft folds, removing all grain, blotches, and painterly noise.",
+                        "--steps", "12",
+                        "--guidance", "2.5",
+                        "--seed", "42",
+                        "--output", &s4_out.to_string_lossy(),
+                    ]),
+                    &tx,
+                );
+                if !ok {
+                    let _ = tx.send(BackendEvent::Error("Stage 4 FLUX 精修失败".into()));
+                    return;
+                }
+                let _ = tx.send(BackendEvent::StageReady(3, s4_out.clone()));
+                if only_stage == Some(4) {
+                    let _ = tx.send(BackendEvent::Done(s4_out));
+                    return;
+                }
+            }
+
+            // Stage 5: 纯 Rust RealESRGAN 2x 超分（~13s）
+            if run_s5 {
+                let esr_in = if s4_out.exists() { &s4_out } else { &s3_out };
+                let _ = tx.send(BackendEvent::Status("Stage 5/5：RealESRGAN 2x 超分中…".into()));
+                let esr_target = if cfg.with_fabric { &s5_out } else { &output };
+                let ok = run_stream(
+                    Command::new("cargo").args([
+                        "run",
+                        "--manifest-path", &root.join("native/Cargo.toml").to_string_lossy(),
+                        "--example", "realesr_run",
+                        "--",
+                        &esr_in.to_string_lossy(),
+                        &esr_target.to_string_lossy(),
+                    ]),
+                    &tx,
+                );
+                if !ok {
+                    let _ = tx.send(BackendEvent::Error("Stage 5 RealESRGAN 超分失败".into()));
+                    return;
+                }
+                if cfg.with_fabric {
+                    let _ = tx.send(BackendEvent::StageReady(4, s5_out.clone()));
+                    let mask_path = input.with_file_name(format!("{stem}_mask_clothes.png"));
+                    if mask_path.exists() {
+                        let _ = tx.send(BackendEvent::Status("可选 Stage 6：织物纹理精修…".into()));
+                        let fab_script = root.join("scripts/fabric_texture_smooth.py");
+                        let _ = run_stream(
+                            Command::new(&py).args([
+                                fab_script.to_string_lossy().as_ref(),
+                                "--input", &s5_out.to_string_lossy(),
+                                "--mask", &mask_path.to_string_lossy(),
+                                "--output", &output.to_string_lossy(),
+                            ]),
+                            &tx,
+                        );
+                    } else {
+                        let _ = std::fs::copy(&s5_out, &output);
+                    }
+                }
+                let _ = tx.send(BackendEvent::StageReady(4, output.clone()));
                 let _ = tx.send(BackendEvent::Done(output));
             }
         });
